@@ -9,6 +9,7 @@
 //! and talks to the portal through calloop channels.
 
 mod clipboard;
+mod shortcuts_inhibit;
 mod state;
 
 
