@@ -102,14 +102,6 @@ a fresh one — a create/destroy loop that never gets as far as capturing. It sh
 up as thousands of sessions in `--status` and, in the log, `session started …
 clipboard_enabled=false` repeating every few milliseconds.
 
-### Checking it without a portal client
-
-```sh
-wl-copy hello
-niri-input-portal --clip-status        # should list text/plain
-niri-input-portal --clip-read          # should print hello
-```
-
 Known limits:
 
 - Claiming the selection discards whatever was on it, exactly as a local copy
@@ -171,10 +163,6 @@ The escapes that do work, in order of convenience:
    niri-input-portal --disarm    # drop the capture and clear the screen edges
    niri-input-portal --status    # what does it think is going on
    ```
-
-   There are matching clipboard commands — `--clip-status`, `--clip-read
-   [mime-type]`, `--clip-claim [mime-type...]` — but those are for diagnosis, not
-   escape.
 
 3. **Kill the process.** `pkill -f niri-input-portal` always works: the
    compositor destroys the surface and with it the pointer lock as soon as the

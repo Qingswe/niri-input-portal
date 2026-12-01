@@ -968,68 +968,6 @@ impl Control {
             .collect::<Vec<_>>()
             .join("\n")
     }
-
-    /// What the compositor currently offers on the clipboard.
-    ///
-    /// This exists so the data-control layer can be checked on its own, without
-    /// a portal client: `wl-copy hi` then `--clip-status` should list
-    /// `text/plain`.
-    async fn clipboard_status(&self) -> String {
-        let clipboard = self.state.clipboard.lock().await;
-        if clipboard.mime_types.is_empty() {
-            return "clipboard is empty (or ext-data-control is unavailable)".to_owned();
-        }
-        format!(
-            "owner={} pending_transfers={} types:\n  {}",
-            if clipboard.owned_by_session { "session" } else { "local" },
-            clipboard.transfers.len(),
-            clipboard.mime_types.join("\n  ")
-        )
-    }
-
-    /// Read the clipboard as text, for checking the read path end to end.
-    async fn clipboard_read(&self, mime_type: String) -> String {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        self.state.wayland.send(WaylandCmd::ClipboardRead {
-            mime_type: mime_type.clone(),
-            reply: reply_tx,
-        });
-
-        let Ok(Some(fd)) = reply_rx.await else {
-            return format!("nothing on the clipboard for {mime_type}");
-        };
-        // The owner writes into the pipe from its own event loop, so this has to
-        // happen off the reactor thread.
-        match tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut file = std::fs::File::from(fd);
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf).map(|_| buf)
-        })
-        .await
-        {
-            Ok(Ok(buf)) => String::from_utf8_lossy(&buf).into_owned(),
-            Ok(Err(err)) => format!("read failed: {err}"),
-            Err(err) => format!("read task failed: {err}"),
-        }
-    }
-
-    /// Claim the clipboard without a session behind it.
-    ///
-    /// Only useful for checking the ownership half of the data-control layer: a
-    /// local paste afterwards shows up as a pending transfer that nothing will
-    /// ever answer, which is exactly what an unbacked claim should look like.
-    async fn clipboard_claim(&self, mime_types: Vec<String>) -> String {
-        if mime_types.is_empty() {
-            self.state.release_clipboard_claim().await;
-            return "released the clipboard claim".to_owned();
-        }
-        let listed = mime_types.join(", ");
-        self.state
-            .wayland
-            .send(WaylandCmd::ClipboardClaim { mime_types });
-        format!("claimed the clipboard for {listed}")
-    }
 }
 
 /// End every in-flight capture, returning the sessions that were active.
