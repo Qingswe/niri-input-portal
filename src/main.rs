@@ -34,20 +34,8 @@ async fn main() -> Result<()> {
         Some("--release") => return call_control("ForceRelease", &()).await,
         Some("--disarm") => return call_control("Disarm", &()).await,
         Some("--status") => return call_control("Status", &()).await,
-        Some("--clip-status") => return call_control("ClipboardStatus", &()).await,
-        // Defaults to the type every clipboard carries, so the common check is
-        // just `--clip-read`.
-        Some("--clip-read") => {
-            let mime = args.get(1).cloned().unwrap_or_else(|| "text/plain".to_owned());
-            return call_control("ClipboardRead", &(mime,)).await;
-        }
-        Some("--clip-claim") => {
-            let mimes: Vec<String> = args[1..].to_vec();
-            return call_control("ClipboardClaim", &(mimes,)).await;
-        }
         Some(other) => anyhow::bail!(
-            "unknown argument {other:?}; expected --release, --disarm, --status, \
-             --clip-status, --clip-read [mime-type] or --clip-claim [mime-type...]"
+            "unknown argument {other:?}; expected --release, --disarm or --status"
         ),
         None => {}
     }
