@@ -1,6 +1,7 @@
 //! The Wayland client that owns the barrier surfaces and the capture grab.
 
 use super::clipboard::{ClipboardHandler, ClipboardState};
+use super::shortcuts_inhibit::ShortcutsInhibitState;
 use super::{place, Edge, PlacedBarrier, WaylandCmd, WaylandEvent};
 use crate::eis_server::{EisCommand, EisHandle, SharedKeymap};
 use anyhow::{Context, Result};
@@ -36,6 +37,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 use wayland_protocols::wp::{
+    keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1,
     pointer_constraints::zv1::client::{zwp_locked_pointer_v1, zwp_pointer_constraints_v1},
     relative_pointer::zv1::client::zwp_relative_pointer_v1,
 };
@@ -59,6 +61,9 @@ struct BarrierSurface {
 struct Capture {
     barrier_id: u32,
     lock: zwp_locked_pointer_v1::ZwpLockedPointerV1,
+    /// Absent when niri offers no shortcut inhibition or there is no seat yet.
+    shortcuts_inhibitor:
+        Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     layer: LayerSurface,
     origin: (i32, i32),
     /// Absent until the portal hands over the session's EIS connection.
@@ -93,6 +98,9 @@ struct AppState {
     pointer: Option<wl_pointer::WlPointer>,
     relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// The seat the keyboard came from, which shortcut inhibition is scoped to.
+    keyboard_seat: Option<wl_seat::WlSeat>,
+    shortcuts_inhibit: Option<ShortcutsInhibitState>,
     keymap: SharedKeymap,
     modifiers: Modifiers,
     last_enter_serial: u32,
@@ -130,6 +138,35 @@ impl AppState {
                 .and_then(|i| i.name)
                 .is_some_and(|n| n == name)
         })
+    }
+
+    fn inhibit_shortcuts(
+        &self,
+        surface: &wl_surface::WlSurface,
+        qh: &QueueHandle<Self>,
+    ) -> Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1> {
+        match (&self.shortcuts_inhibit, &self.keyboard_seat) {
+            (Some(inhibit), Some(seat)) => Some(inhibit.inhibit(surface, seat, qh)),
+            _ => None,
+        }
+    }
+
+    /// Point an active capture's inhibitor at the current keyboard seat, which
+    /// may have appeared, changed or gone since the capture began.
+    fn reinhibit_shortcuts(&mut self, qh: &QueueHandle<Self>) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        // The old one must go first: a second inhibitor for the same surface and
+        // seat is a protocol error.
+        if let Some(old) = capture.shortcuts_inhibitor.take() {
+            old.destroy();
+        }
+        let surface = capture.layer.wl_surface().clone();
+        let inhibitor = self.inhibit_shortcuts(&surface, qh);
+        if let Some(capture) = &mut self.capture {
+            capture.shortcuts_inhibitor = inhibitor;
+        }
     }
 
     fn disarm(&mut self) {
@@ -297,6 +334,9 @@ impl AppState {
         // Widen the input region to the whole surface for the duration of the
         // capture; the pointer is locked anyway and this keeps focus stable.
         self.set_input_strip(&surface, None);
+        // Without this niri runs its own binds locally instead of letting them
+        // reach the remote screen.
+        let shortcuts_inhibitor = self.inhibit_shortcuts(&surface, qh);
         layer.commit();
 
         // A locked pointer still draws a cursor; hide it so the screen looks
@@ -307,6 +347,7 @@ impl AppState {
         self.capture = Some(Capture {
             barrier_id,
             lock,
+            shortcuts_inhibitor,
             layer,
             origin,
             eis: None,
@@ -364,6 +405,9 @@ impl AppState {
         capture.layer.wl_surface().commit();
 
         capture.lock.destroy();
+        if let Some(inhibitor) = &capture.shortcuts_inhibitor {
+            inhibitor.destroy();
+        }
         capture.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         // Shrink the input region back to the outer strip so the rest of the
         // surface stops swallowing clicks.
@@ -607,7 +651,11 @@ impl SeatHandler for AppState {
                 // Bound up front rather than on capture, because the keymap
                 // arrives on this object and the EIS device needs it earlier.
                 match self.seat_state.get_keyboard(qh, &seat, None) {
-                    Ok(k) => self.keyboard = Some(k),
+                    Ok(k) => {
+                        self.keyboard = Some(k);
+                        self.keyboard_seat = Some(seat.clone());
+                        self.reinhibit_shortcuts(qh);
+                    }
                     Err(err) => warn!("failed to acquire the keyboard: {err}"),
                 }
                 // The data-control device hangs off a seat too, and the
@@ -625,7 +673,7 @@ impl SeatHandler for AppState {
     fn remove_capability(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: wl_seat::WlSeat,
         capability: Capability,
     ) {
@@ -643,6 +691,8 @@ impl SeatHandler for AppState {
                 if let Some(k) = self.keyboard.take() {
                     k.release();
                 }
+                self.keyboard_seat = None;
+                self.reinhibit_shortcuts(qh);
             }
             _ => {}
         }
@@ -980,6 +1030,16 @@ pub fn run(
         }
     };
 
+    let shortcuts_inhibit = match ShortcutsInhibitState::bind(&globals, &qh) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!(
+                "no zwp_keyboard_shortcuts_inhibit_manager_v1 ({err}); niri binds will run locally during capture"
+            );
+            None
+        }
+    };
+
     let mut state = AppState {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -993,6 +1053,8 @@ pub fn run(
         pointer: None,
         relative_pointer: None,
         keyboard: None,
+        keyboard_seat: None,
+        shortcuts_inhibit,
         keymap,
         modifiers: Modifiers::default(),
         last_enter_serial: 0,
