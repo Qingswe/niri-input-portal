@@ -140,6 +140,35 @@ impl AppState {
         })
     }
 
+    fn inhibit_shortcuts(
+        &self,
+        surface: &wl_surface::WlSurface,
+        qh: &QueueHandle<Self>,
+    ) -> Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1> {
+        match (&self.shortcuts_inhibit, &self.keyboard_seat) {
+            (Some(inhibit), Some(seat)) => Some(inhibit.inhibit(surface, seat, qh)),
+            _ => None,
+        }
+    }
+
+    /// Point an active capture's inhibitor at the current keyboard seat, which
+    /// may have appeared, changed or gone since the capture began.
+    fn reinhibit_shortcuts(&mut self, qh: &QueueHandle<Self>) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        // The old one must go first: a second inhibitor for the same surface and
+        // seat is a protocol error.
+        if let Some(old) = capture.shortcuts_inhibitor.take() {
+            old.destroy();
+        }
+        let surface = capture.layer.wl_surface().clone();
+        let inhibitor = self.inhibit_shortcuts(&surface, qh);
+        if let Some(capture) = &mut self.capture {
+            capture.shortcuts_inhibitor = inhibitor;
+        }
+    }
+
     fn disarm(&mut self) {
         if !self.surfaces.is_empty() {
             debug!("tearing down {} barrier surface(s)", self.surfaces.len());
@@ -307,10 +336,7 @@ impl AppState {
         self.set_input_strip(&surface, None);
         // Without this niri runs its own binds locally instead of letting them
         // reach the remote screen.
-        let shortcuts_inhibitor = match (&self.shortcuts_inhibit, &self.keyboard_seat) {
-            (Some(inhibit), Some(seat)) => Some(inhibit.inhibit(&surface, seat, qh)),
-            _ => None,
-        };
+        let shortcuts_inhibitor = self.inhibit_shortcuts(&surface, qh);
         layer.commit();
 
         // A locked pointer still draws a cursor; hide it so the screen looks
@@ -628,6 +654,7 @@ impl SeatHandler for AppState {
                     Ok(k) => {
                         self.keyboard = Some(k);
                         self.keyboard_seat = Some(seat.clone());
+                        self.reinhibit_shortcuts(qh);
                     }
                     Err(err) => warn!("failed to acquire the keyboard: {err}"),
                 }
@@ -646,7 +673,7 @@ impl SeatHandler for AppState {
     fn remove_capability(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: wl_seat::WlSeat,
         capability: Capability,
     ) {
@@ -664,6 +691,8 @@ impl SeatHandler for AppState {
                 if let Some(k) = self.keyboard.take() {
                     k.release();
                 }
+                self.keyboard_seat = None;
+                self.reinhibit_shortcuts(qh);
             }
             _ => {}
         }
